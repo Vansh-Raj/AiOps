@@ -1,0 +1,7 @@
+---
+- name: Restart AIOps stack
+  community.docker.docker_compose_v2:
+    project_src: "{{ aiops_dir }}"
+    state: present
+    recreate: always
+  become_user: "{{ aiops_user }}"

@@ -1,0 +1,106 @@
+services:
+
+  # ── Flask web application ────────────────────────────────────────────────────
+  app:
+    build: .
+    container_name: aiops-app
+    restart: unless-stopped
+    ports:
+      - "5000:5000"
+    environment:
+      METRICS_FILE: /app/data/metrics.csv
+      SCALING_STATE_FILE: /app/data/scaling_state.json
+      PREDICTOR_LOG: /app/data/predictor_log.csv
+    volumes:
+      - aiops-data:/app/data
+    networks:
+      - aiops-net
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request; urllib.request.urlopen('http://localhost:5000/health')"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  # ── AI predictor engine ──────────────────────────────────────────────────────
+  predictor:
+    build: .
+    container_name: aiops-predictor
+    restart: unless-stopped
+    command: ["python", "predictor.py", "--interval", "10"]
+    environment:
+      METRICS_FILE: /app/data/metrics.csv
+      SCALING_STATE_FILE: /app/data/scaling_state.json
+      PREDICTOR_LOG: /app/data/predictor_log.csv
+      APP_URL: http://app:5000
+    volumes:
+      - aiops-data:/app/data
+    networks:
+      - aiops-net
+    depends_on:
+      app:
+        condition: service_healthy
+
+  # ── Traffic generator ────────────────────────────────────────────────────────
+  traffic:
+    build: .
+    container_name: aiops-traffic
+    restart: "no"
+    command: ["python", "traffic_generator.py", "--mode", "full", "--duration", "3600"]
+    environment:
+      APP_URL: http://app:5000
+    networks:
+      - aiops-net
+    depends_on:
+      app:
+        condition: service_healthy
+
+  # ── HPA / orchestration simulator ───────────────────────────────────────────
+  hpa:
+    build: .
+    container_name: aiops-hpa
+    restart: unless-stopped
+    command: ["python", "docker_simulator.py", "hpa", "--interval", "5"]
+    environment:
+      SCALING_STATE_FILE: /app/data/scaling_state.json
+    volumes:
+      - aiops-data:/app/data
+    networks:
+      - aiops-net
+    depends_on:
+      - predictor
+
+  # ── Streamlit dashboard ──────────────────────────────────────────────────────
+  dashboard:
+    build: .
+    container_name: aiops-dashboard
+    restart: unless-stopped
+    command:
+      - streamlit
+      - run
+      - dashboard.py
+      - --server.port=8501
+      - --server.headless=true
+      - --server.address=0.0.0.0
+    ports:
+      - "8501:8501"
+    environment:
+      METRICS_FILE: /app/data/metrics.csv
+      SCALING_STATE_FILE: /app/data/scaling_state.json
+      PREDICTOR_LOG: /app/data/predictor_log.csv
+    volumes:
+      - aiops-data:/app/data
+    networks:
+      - aiops-net
+    depends_on:
+      - app
+
+volumes:
+  aiops-data:
+    name: aiops-data
+
+networks:
+  aiops-net:
+    name: aiops-net
+    driver: bridge

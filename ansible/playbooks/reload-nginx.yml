@@ -1,0 +1,45 @@
+---
+# reload-nginx.yml — pull current workers from Flask API, regenerate Nginx config, reload
+# Included by provision-worker.yml and terminate-worker.yml
+
+- name: Fetch current worker list from control plane
+  ansible.builtin.uri:
+    url: "{{ control_plane_url }}/workers"
+    method: GET
+    return_content: true
+  register: workers_resp
+
+- name: Parse worker IPs
+  ansible.builtin.set_fact:
+    analyst_workers: >-
+      {{ (workers_resp.json.analyst | selectattr('reachable', 'equalto', true)
+          | map(attribute='url') | map('regex_replace', 'http://', '')
+          | map('regex_replace', ':6000', '') | list) }}
+    devops_workers: >-
+      {{ (workers_resp.json.devops | selectattr('reachable', 'equalto', true)
+          | map(attribute='url') | map('regex_replace', 'http://', '')
+          | map('regex_replace', ':6000', '') | list) }}
+    code_workers: >-
+      {{ (workers_resp.json.code | selectattr('reachable', 'equalto', true)
+          | map(attribute='url') | map('regex_replace', 'http://', '')
+          | map('regex_replace', ':6000', '') | list) }}
+
+- name: Render Nginx config
+  ansible.builtin.template:
+    src: "../templates/nginx.conf.j2"
+    dest: "/etc/nginx/nginx.conf"
+    mode: "0644"
+  delegate_to: "{{ control_plane_ip }}"
+  become: true
+
+- name: Test Nginx config
+  ansible.builtin.command: nginx -t
+  delegate_to: "{{ control_plane_ip }}"
+  become: true
+
+- name: Reload Nginx (zero downtime)
+  ansible.builtin.systemd:
+    name: nginx
+    state: reloaded
+  delegate_to: "{{ control_plane_ip }}"
+  become: true

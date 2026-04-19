@@ -1,0 +1,55 @@
+---
+# terminate-worker.yml — deregister worker, terminate EC2 instance, reload Nginx
+#
+# Called by AIOps predictor when CPU < 40% and more than 1 worker is running:
+#   ansible-playbook terminate-worker.yml -e "worker_id=3 agent=devops"
+
+- name: Terminate EC2 worker node
+  hosts: localhost
+  gather_facts: false
+  vars:
+    control_plane_ip: "{{ lookup('env', 'CONTROL_PLANE_IP') }}"
+    control_plane_url: "http://{{ control_plane_ip }}:5000"
+    agent_port: 6000
+
+  tasks:
+    - name: Load worker IP from state file
+      ansible.builtin.set_fact:
+        worker_ip: "{{ lookup('file', '/tmp/worker_' + worker_id + '_ip') }}"
+
+    - name: Deregister worker from control plane
+      ansible.builtin.uri:
+        url: "{{ control_plane_url }}/workers/deregister"
+        method: POST
+        body_format: json
+        body:
+          agent: "{{ agent }}"
+          url: "http://{{ worker_ip }}:{{ agent_port }}"
+        status_code: 200
+      ignore_errors: true
+
+    - name: Update Nginx config on control plane
+      ansible.builtin.include_tasks: reload-nginx.yml
+
+    - name: Drain in-flight requests (wait 15s)
+      ansible.builtin.pause:
+        seconds: 15
+
+    - name: Terminate EC2 instance by tag
+      amazon.aws.ec2_instance:
+        filters:
+          "tag:WorkerId": "{{ worker_id }}"
+          "tag:Agent": "{{ agent }}"
+          "tag:Role": aiops-worker
+          instance-state-name: running
+        state: absent
+        wait: true
+
+    - name: Remove local state file
+      ansible.builtin.file:
+        path: "/tmp/worker_{{ worker_id }}_ip"
+        state: absent
+
+    - name: Print confirmation
+      ansible.builtin.debug:
+        msg: "Worker {{ worker_id }} ({{ agent }}) terminated and deregistered"

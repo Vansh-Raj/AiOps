@@ -1,0 +1,66 @@
+---
+# scale.yml — manually override replica count via the AIOps API
+# Usage:
+#   ansible-playbook playbooks/scale.yml -e "replicas=4"
+#   ansible-playbook playbooks/scale.yml -e "replicas=1 workload=idle"
+
+- name: Scale AIOps replicas
+  hosts: app_servers
+  gather_facts: false
+
+  vars:
+    replicas: 2          # override with -e replicas=N
+    workload: ""         # optional: normal|spike|ramp|idle|stress
+    api_base: "http://{{ ansible_host }}:{{ flask_port }}"
+
+  tasks:
+    - name: Validate replica count
+      ansible.builtin.assert:
+        that:
+          - replicas | int >= 1
+          - replicas | int <= 8
+        fail_msg: "replicas must be between 1 and 8 (got {{ replicas }})"
+
+    - name: Set replica count via API
+      ansible.builtin.uri:
+        url: "{{ api_base }}/replicas/set"
+        method: POST
+        body_format: json
+        body:
+          replicas: "{{ replicas | int }}"
+        status_code: 200
+      register: scale_resp
+
+    - name: Show scaling response
+      ansible.builtin.debug:
+        msg: "Replicas set to {{ scale_resp.json.replicas }}"
+
+    - name: Set workload mode (optional)
+      ansible.builtin.uri:
+        url: "{{ api_base }}/workload/set"
+        method: POST
+        body_format: json
+        body:
+          mode: "{{ workload }}"
+        status_code: 200
+      when: workload != ""
+      register: workload_resp
+
+    - name: Show workload response
+      ansible.builtin.debug:
+        msg: "Workload set to {{ workload_resp.json.workload }}"
+      when: workload != ""
+
+    - name: Confirm current health
+      ansible.builtin.uri:
+        url: "{{ api_base }}/health"
+        status_code: 200
+      register: health
+
+    - name: Show health
+      ansible.builtin.debug:
+        msg:
+          - "CPU     : {{ health.json.cpu }}%"
+          - "Memory  : {{ health.json.memory }}%"
+          - "Replicas: {{ health.json.replicas }}"
+          - "Workload: {{ health.json.workload }}"

@@ -1,0 +1,79 @@
+---
+- name: Create aiops system user
+  ansible.builtin.user:
+    name: "{{ aiops_user }}"
+    system: true
+    shell: /bin/bash
+    create_home: true
+
+- name: Create project directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "{{ aiops_user }}"
+    group: "{{ aiops_user }}"
+    mode: "0755"
+  loop:
+    - "{{ aiops_dir }}"
+    - "{{ aiops_data_dir }}"
+
+- name: Sync project files to server
+  ansible.posix.synchronize:
+    src: "{{ playbook_dir }}/../../"
+    dest: "{{ aiops_dir }}/"
+    rsync_opts:
+      - "--exclude=.git"
+      - "--exclude=__pycache__"
+      - "--exclude=*.pyc"
+      - "--exclude=ansible/"
+      - "--exclude=Context/"
+      - "--exclude=*.csv"
+      - "--exclude=*.json"
+      - "--exclude=.venv"
+  notify: Restart AIOps stack
+
+- name: Render docker-compose override (data volume paths)
+  ansible.builtin.template:
+    src: docker-compose.override.yml.j2
+    dest: "{{ aiops_dir }}/docker-compose.override.yml"
+    owner: "{{ aiops_user }}"
+    group: "{{ aiops_user }}"
+    mode: "0644"
+  notify: Restart AIOps stack
+
+- name: Build Docker images
+  community.docker.docker_compose_v2:
+    project_src: "{{ aiops_dir }}"
+    build: always
+    state: present
+  become_user: "{{ aiops_user }}"
+
+- name: Start AIOps stack
+  community.docker.docker_compose_v2:
+    project_src: "{{ aiops_dir }}"
+    state: present
+    pull: missing
+  become_user: "{{ aiops_user }}"
+
+- name: Wait for Flask health endpoint
+  ansible.builtin.uri:
+    url: "http://localhost:{{ flask_port }}/health"
+    status_code: 200
+  register: health_check
+  retries: 12
+  delay: 5
+  until: health_check.status == 200
+
+- name: Configure UFW — allow Flask port
+  community.general.ufw:
+    rule: allow
+    port: "{{ flask_port }}"
+    proto: tcp
+  when: ansible_os_family == "Debian"
+
+- name: Configure UFW — allow dashboard port
+  community.general.ufw:
+    rule: allow
+    port: "{{ dashboard_port }}"
+    proto: tcp
+  when: ansible_os_family == "Debian"

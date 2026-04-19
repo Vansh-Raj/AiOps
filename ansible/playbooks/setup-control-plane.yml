@@ -1,0 +1,255 @@
+---
+# setup-control-plane.yml — provision T3 Micro #1 from scratch
+#
+# Run once from your local machine:
+#   ansible-playbook playbooks/setup-control-plane.yml
+#
+# What it does:
+#   1. Launches a t2.micro EC2 instance (free tier)
+#   2. Installs Docker, Nginx, Python, Ansible
+#   3. Deploys AIOps Flask app + predictor
+#   4. Configures Nginx as reverse proxy + load balancer
+#   5. Opens ports 80, 5000, 8501
+
+- name: Launch T3 #1 control plane on AWS
+  hosts: localhost
+  gather_facts: false
+  vars:
+    instance_type: t3.micro
+    ami_id: "{{ lookup('env', 'AWS_UBUNTU_AMI') | default('ami-0c7217cdde317cfec') }}"
+    key_name: "{{ lookup('env', 'AWS_KEY_NAME') }}"
+    security_group: "{{ lookup('env', 'AWS_SG_ID') }}"
+    subnet_id: "{{ lookup('env', 'AWS_SUBNET_ID') }}"
+    region: "{{ lookup('env', 'AWS_REGION') | default('us-east-1') }}"
+
+  tasks:
+    - name: Launch EC2 t2.micro (free tier)
+      amazon.aws.ec2_instance:
+        name: aiops-control-plane
+        instance_type: "{{ instance_type }}"
+        image_id: "{{ ami_id }}"
+        key_name: "{{ key_name }}"
+        security_group: "{{ security_group }}"
+        subnet_id: "{{ subnet_id }}"
+        region: "{{ region }}"
+        network:
+          assign_public_ip: true
+        tags:
+          Role: aiops-control-plane
+          Name: aiops-control-plane
+        state: present
+        wait: true
+        wait_timeout: 300
+      register: ec2
+
+    - name: Store public IP
+      ansible.builtin.set_fact:
+        control_ip: "{{ ec2.instances[0].public_ip_address }}"
+
+    - name: Add to inventory
+      ansible.builtin.add_host:
+        name: control-plane
+        ansible_host: "{{ control_ip }}"
+        ansible_user: ubuntu
+        ansible_ssh_private_key_file: "~/.ssh/{{ key_name }}.pem"
+        ansible_ssh_common_args: "-o StrictHostKeyChecking=no"
+
+    - name: Wait for SSH
+      ansible.builtin.wait_for:
+        host: "{{ control_ip }}"
+        port: 22
+        delay: 15
+        timeout: 120
+
+    - name: Save control plane IP locally
+      ansible.builtin.copy:
+        content: "{{ control_ip }}"
+        dest: "{{ playbook_dir }}/../.control_plane_ip"
+        mode: "0644"
+
+    - name: Update inventory hosts.ini
+      ansible.builtin.lineinfile:
+        path: "{{ playbook_dir }}/../inventory/hosts.ini"
+        regexp: "^aiops-control"
+        line: "aiops-control ansible_host={{ control_ip }}"
+
+    - name: Print IP
+      ansible.builtin.debug:
+        msg: "Control plane IP: {{ control_ip }} — SSH: ssh -i ~/.ssh/{{ key_name }}.pem ubuntu@{{ control_ip }}"
+
+
+- name: Configure control plane
+  hosts: control-plane
+  gather_facts: true
+  become: true
+  vars:
+    aiops_dir: /opt/aiops
+    aiops_user: ubuntu
+    flask_port: 5000
+
+  tasks:
+    - name: Update apt and install base packages
+      ansible.builtin.apt:
+        name: [curl, git, python3, python3-pip, nginx, ansible, awscli]
+        state: present
+        update_cache: true
+
+    - name: Install Docker
+      ansible.builtin.shell: curl -fsSL https://get.docker.com | sh
+      args:
+        creates: /usr/bin/docker
+
+    - name: Add ubuntu to docker group
+      ansible.builtin.user:
+        name: ubuntu
+        groups: docker
+        append: true
+
+    - name: Create AIOps directory
+      ansible.builtin.file:
+        path: "{{ aiops_dir }}"
+        state: directory
+        owner: ubuntu
+        mode: "0755"
+
+    - name: Sync project files
+      ansible.posix.synchronize:
+        src: "{{ playbook_dir }}/../../"
+        dest: "{{ aiops_dir }}/"
+        rsync_opts:
+          - "--exclude=.git"
+          - "--exclude=__pycache__"
+          - "--exclude=*.pyc"
+          - "--exclude=dashboard/node_modules"
+          - "--exclude=dashboard/dist"
+          - "--exclude=Context/"
+
+    - name: Install Python dependencies
+      ansible.builtin.pip:
+        requirements: "{{ aiops_dir }}/requirements.txt"
+        state: present
+
+    - name: Install Ansible AWS collection on control plane
+      ansible.builtin.command: >
+        ansible-galaxy collection install amazon.aws community.general
+      become_user: ubuntu
+      changed_when: true
+
+    - name: Create systemd service — Flask app
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/aiops-app.service
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=AIOps Flask App
+          After=network.target
+
+          [Service]
+          User=ubuntu
+          WorkingDirectory={{ aiops_dir }}
+          ExecStart=/usr/bin/python3 app.py
+          Restart=always
+          RestartSec=5
+          Environment=PYTHONUNBUFFERED=1
+          Environment=WORKERS_FILE={{ aiops_dir }}/workers.json
+
+          [Install]
+          WantedBy=multi-user.target
+
+    - name: Create systemd service — AIOps predictor
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/aiops-predictor.service
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=AIOps AI Predictor
+          After=aiops-app.service
+          Requires=aiops-app.service
+
+          [Service]
+          User=ubuntu
+          WorkingDirectory={{ aiops_dir }}
+          ExecStart=/usr/bin/python3 predictor.py --interval 10
+          Restart=always
+          RestartSec=10
+          Environment=PYTHONUNBUFFERED=1
+          Environment=ANSIBLE_DIR={{ aiops_dir }}/ansible
+          Environment=AWS_KEY_NAME={{ lookup('env', 'AWS_KEY_NAME') }}
+          Environment=AWS_SG_ID={{ lookup('env', 'AWS_SG_ID') }}
+          Environment=AWS_SUBNET_ID={{ lookup('env', 'AWS_SUBNET_ID') }}
+          Environment=AWS_UBUNTU_AMI={{ lookup('env', 'AWS_UBUNTU_AMI') }}
+          Environment=AWS_DEFAULT_REGION={{ lookup('env', 'AWS_REGION') | default('us-east-1') }}
+          Environment=CONTROL_PLANE_IP={{ ansible_default_ipv4.address }}
+
+          [Install]
+          WantedBy=multi-user.target
+
+    - name: Write initial workers.json
+      ansible.builtin.copy:
+        dest: "{{ aiops_dir }}/workers.json"
+        content: |
+          {
+            "analyst": [],
+            "devops":  [],
+            "code":    []
+          }
+        owner: ubuntu
+        mode: "0644"
+
+    - name: Place Nginx config
+      ansible.builtin.template:
+        src: "../templates/nginx.conf.j2"
+        dest: /etc/nginx/nginx.conf
+        mode: "0644"
+      vars:
+        analyst_workers: []
+        devops_workers: []
+        code_workers: []
+      notify: Reload Nginx
+
+    - name: Enable and start all services
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        state: started
+        enabled: true
+        daemon_reload: true
+      loop:
+        - nginx
+        - aiops-app
+        - aiops-predictor
+
+    - name: Open ports with UFW
+      community.general.ufw:
+        rule: allow
+        port: "{{ item }}"
+        proto: tcp
+      loop: ["22", "80", "5000", "8501"]
+
+    - name: Enable UFW
+      community.general.ufw:
+        state: enabled
+        policy: deny
+        direction: incoming
+
+    - name: Wait for Flask health
+      ansible.builtin.uri:
+        url: "http://localhost:{{ flask_port }}/health"
+        status_code: 200
+      retries: 12
+      delay: 5
+      register: health
+      until: health.status == 200
+
+  handlers:
+    - name: Reload Nginx
+      ansible.builtin.systemd:
+        name: nginx
+        state: reloaded
+
+  post_tasks:
+    - name: Print summary
+      ansible.builtin.debug:
+        msg:
+          - "Control plane is live"
+          - "Flask API : http://{{ ansible_host }}:5000"
+          - "Next step : ansible-playbook playbooks/setup-base-worker.yml"

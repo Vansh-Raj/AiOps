@@ -1,0 +1,73 @@
+---
+# deploy.yml — build images and bring up the full AIOps stack
+# Usage: ansible-playbook playbooks/deploy.yml [-l app_servers] [--tags build]
+#
+# Tags:
+#   build    — only rebuild Docker images
+#   restart  — only restart the stack without rebuild
+#   validate — run validation.py inside the predictor container
+
+- name: Deploy AIOps stack
+  hosts: app_servers
+  gather_facts: true
+  serial: 1        # rolling deploy — one node at a time
+
+  vars:
+    compose_file: "{{ aiops_dir }}/docker-compose.yml"
+
+  pre_tasks:
+    - name: Check Docker is running
+      ansible.builtin.systemd:
+        name: docker
+        state: started
+      tags: [always]
+
+    - name: Record deployment start time
+      ansible.builtin.set_fact:
+        deploy_start: "{{ ansible_date_time.iso8601 }}"
+      tags: [always]
+
+  roles:
+    - aiops
+
+  post_tasks:
+    - name: Verify all containers are healthy
+      ansible.builtin.shell: |
+        docker compose -f {{ compose_file }} ps --format json
+      register: compose_ps
+      changed_when: false
+      tags: [always]
+
+    - name: Show container status
+      ansible.builtin.debug:
+        msg: "{{ compose_ps.stdout }}"
+      tags: [always]
+
+    - name: Run statistical validation inside predictor container
+      ansible.builtin.shell: |
+        docker compose -f {{ compose_file }} exec -T predictor \
+          python validation.py
+      register: validation_out
+      ignore_errors: true
+      tags: [validate]
+
+    - name: Show validation output
+      ansible.builtin.debug:
+        msg: "{{ validation_out.stdout_lines }}"
+      when: validation_out is defined
+      tags: [validate]
+
+    - name: Record deployment to log
+      ansible.builtin.lineinfile:
+        path: "{{ aiops_dir }}/deploy.log"
+        create: true
+        line: "{{ deploy_start }} → {{ ansible_date_time.iso8601 }} | host={{ inventory_hostname }}"
+        mode: "0644"
+      tags: [always]
+
+    - name: Print access URLs
+      ansible.builtin.debug:
+        msg:
+          - "Dashboard : http://{{ ansible_host }}:{{ dashboard_port }}"
+          - "API       : http://{{ ansible_host }}:{{ flask_port }}"
+      tags: [always]

@@ -1,0 +1,10 @@
+---
+# These override defaults — put secrets in ansible-vault encrypted files,
+# not here. Reference them as: ansible-vault encrypt_string 'value' --name 'key'
+
+aiops_env:
+  METRICS_FILE: "{{ aiops_data_dir }}/metrics.csv"
+  SCALING_STATE_FILE: "{{ aiops_data_dir }}/scaling_state.json"
+  PREDICTOR_LOG: "{{ aiops_data_dir }}/predictor_log.csv"
+  APP_URL: "http://app:{{ flask_port }}"
+  PYTHONUNBUFFERED: "1"

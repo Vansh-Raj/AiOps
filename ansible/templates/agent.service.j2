@@ -1,0 +1,19 @@
+[Unit]
+Description=AIOps {{ agent }} Agent
+After=network.target ollama.service
+Requires=ollama.service
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory={{ aiops_dir }}/agents/{{ agent }}
+ExecStart=/usr/local/bin/gunicorn agent:app --bind 0.0.0.0:{{ agent_port }} --workers 2 --timeout 180
+Restart=always
+RestartSec=5
+Environment=OLLAMA_URL=http://localhost:11434
+Environment=MODEL=gemma3:1b
+Environment=WORKER_ID={{ worker_id }}
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

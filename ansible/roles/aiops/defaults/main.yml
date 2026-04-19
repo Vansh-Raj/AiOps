@@ -1,0 +1,18 @@
+---
+aiops_user: aiops
+aiops_dir: /opt/aiops
+aiops_data_dir: /opt/aiops/data
+aiops_repo: "https://github.com/your-org/aiops.git"   # update with real repo
+aiops_branch: main
+
+# Docker image tag built on deploy
+aiops_image_tag: "{{ lookup('pipe', 'git -C ' + playbook_dir + '/../ rev-parse --short HEAD') | default('latest') }}"
+
+# Flask app
+flask_port: 5000
+dashboard_port: 8501
+
+# Scaling bounds (passed into containers)
+scale_min_replicas: 1
+scale_max_replicas: 8
+predictor_interval: 10

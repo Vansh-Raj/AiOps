@@ -1,0 +1,245 @@
+---
+# setup-base-worker.yml — provision T3 #2, the always-on base worker
+#
+# Run after setup-control-plane.yml:
+#   ansible-playbook playbooks/setup-base-worker.yml
+#
+# This worker always runs all 3 agents.
+# T3 #3 and #4 are provisioned dynamically by provision-worker.yml.
+
+- name: Launch T3 #2 base worker on AWS
+  hosts: localhost
+  gather_facts: false
+  vars:
+    instance_type: t3.micro
+    ami_id: "{{ lookup('env', 'AWS_UBUNTU_AMI') | default('ami-0c7217cdde317cfec') }}"
+    key_name: "{{ lookup('env', 'AWS_KEY_NAME') }}"
+    security_group: "{{ lookup('env', 'AWS_SG_ID') }}"
+    subnet_id: "{{ lookup('env', 'AWS_SUBNET_ID') }}"
+    region: "{{ lookup('env', 'AWS_REGION') | default('us-east-1') }}"
+    control_plane_ip: "{{ lookup('file', playbook_dir + '/../.control_plane_ip') }}"
+
+  tasks:
+    - name: Launch EC2 t2.micro base worker
+      amazon.aws.ec2_instance:
+        name: aiops-worker-2-base
+        instance_type: "{{ instance_type }}"
+        image_id: "{{ ami_id }}"
+        key_name: "{{ key_name }}"
+        security_group: "{{ security_group }}"
+        subnet_id: "{{ subnet_id }}"
+        region: "{{ region }}"
+        network:
+          assign_public_ip: true
+        volumes:
+          - device_name: /dev/sda1
+            ebs:
+              volume_size: 20
+              volume_type: gp3
+              delete_on_termination: true
+        tags:
+          Role: aiops-worker
+          WorkerId: "2"
+          Agent: base
+          Name: aiops-worker-2
+        state: present
+        wait: true
+        wait_timeout: 300
+      register: ec2
+
+    - name: Store worker IP
+      ansible.builtin.set_fact:
+        worker_ip: "{{ ec2.instances[0].public_ip_address }}"
+
+    - name: Add to inventory
+      ansible.builtin.add_host:
+        name: worker-2
+        ansible_host: "{{ worker_ip }}"
+        ansible_user: ubuntu
+        ansible_ssh_private_key_file: "~/.ssh/{{ key_name }}.pem"
+        ansible_ssh_common_args: "-o StrictHostKeyChecking=no"
+
+    - name: Wait for SSH
+      ansible.builtin.wait_for:
+        host: "{{ worker_ip }}"
+        port: 22
+        delay: 15
+        timeout: 120
+
+    - name: Save worker IP locally
+      ansible.builtin.copy:
+        content: "{{ worker_ip }}"
+        dest: "{{ playbook_dir }}/../.worker_2_ip"
+        mode: "0644"
+
+    - name: Update inventory hosts.ini
+      ansible.builtin.lineinfile:
+        path: "{{ playbook_dir }}/../inventory/hosts.ini"
+        regexp: "^aiops-worker-2"
+        line: "aiops-worker-2 ansible_host={{ worker_ip }}"
+
+
+- name: Configure base worker — Ollama + all 3 agents
+  hosts: worker-2
+  gather_facts: true
+  become: true
+  vars:
+    aiops_dir: /opt/aiops
+    agent_port: 6000
+    worker_id: "2"
+    control_plane_ip: "{{ lookup('file', playbook_dir + '/../.control_plane_ip') }}"
+    control_plane_url: "http://{{ control_plane_ip }}:5000"
+
+  tasks:
+    - name: Update apt
+      ansible.builtin.apt:
+        update_cache: true
+        upgrade: dist
+
+    - name: Install packages
+      ansible.builtin.apt:
+        name: [curl, python3, python3-pip, git]
+        state: present
+
+    - name: Add 1GB swap (required for Gemma on t2.micro)
+      ansible.builtin.shell: |
+        if [ ! -f /swapfile ]; then
+          fallocate -l 1G /swapfile
+          chmod 600 /swapfile
+          mkswap /swapfile
+          swapon /swapfile
+          echo '/swapfile none swap sw 0 0' >> /etc/fstab
+        fi
+      args:
+        creates: /swapfile
+
+    - name: Install Ollama
+      ansible.builtin.shell: curl -fsSL https://ollama.ai/install.sh | sh
+      args:
+        creates: /usr/local/bin/ollama
+
+    - name: Start Ollama service
+      ansible.builtin.systemd:
+        name: ollama
+        state: started
+        enabled: true
+
+    - name: Pull Gemma 3 1B (takes 2-5 min)
+      ansible.builtin.command: ollama pull gemma3:1b
+      register: pull
+      changed_when: "'already up to date' not in pull.stdout"
+      timeout: 600
+
+    - name: Create agent directories
+      ansible.builtin.file:
+        path: "{{ aiops_dir }}/agents/{{ item }}"
+        state: directory
+        owner: ubuntu
+        mode: "0755"
+      loop: [analyst, devops, code]
+
+    - name: Copy shared requirements
+      ansible.builtin.copy:
+        src: "../../agents/requirements.txt"
+        dest: "{{ aiops_dir }}/agents/requirements.txt"
+
+    - name: Copy agent apps
+      ansible.builtin.copy:
+        src: "../../agents/{{ item }}/agent.py"
+        dest: "{{ aiops_dir }}/agents/{{ item }}/agent.py"
+      loop: [analyst, devops, code]
+
+    - name: Install Python dependencies
+      ansible.builtin.pip:
+        requirements: "{{ aiops_dir }}/agents/requirements.txt"
+
+    # Each agent runs on a different port on the same machine
+    - name: Create systemd services for all 3 agents
+      ansible.builtin.copy:
+        dest: "/etc/systemd/system/aiops-{{ item.agent }}.service"
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=AIOps {{ item.agent }} Agent
+          After=ollama.service
+          Requires=ollama.service
+
+          [Service]
+          User=ubuntu
+          WorkingDirectory={{ aiops_dir }}/agents/{{ item.agent }}
+          ExecStart=/usr/local/bin/gunicorn agent:app --bind 0.0.0.0:{{ item.port }} --workers 2 --timeout 180
+          Restart=always
+          RestartSec=5
+          Environment=OLLAMA_URL=http://localhost:11434
+          Environment=MODEL=gemma3:1b
+          Environment=WORKER_ID={{ worker_id }}
+          Environment=PYTHONUNBUFFERED=1
+
+          [Install]
+          WantedBy=multi-user.target
+      loop:
+        - { agent: analyst, port: 6001 }
+        - { agent: devops,  port: 6002 }
+        - { agent: code,    port: 6003 }
+
+    - name: Start all agent services
+      ansible.builtin.systemd:
+        name: "aiops-{{ item }}"
+        state: started
+        enabled: true
+        daemon_reload: true
+      loop: [analyst, devops, code]
+
+    - name: Open agent ports in UFW
+      community.general.ufw:
+        rule: allow
+        port: "{{ item }}"
+        proto: tcp
+      loop: ["22", "6001", "6002", "6003"]
+
+    - name: Enable UFW
+      community.general.ufw:
+        state: enabled
+        policy: deny
+        direction: incoming
+
+    - name: Wait for all agents to be healthy
+      ansible.builtin.uri:
+        url: "http://localhost:{{ item }}/health"
+        status_code: 200
+      retries: 15
+      delay: 5
+      until: health_check.status == 200
+      register: health_check
+      loop: [6001, 6002, 6003]
+
+  post_tasks:
+    - name: Register all 3 agents with control plane
+      ansible.builtin.uri:
+        url: "{{ control_plane_url }}/workers/register"
+        method: POST
+        body_format: json
+        body:
+          agent: "{{ item.agent }}"
+          url: "http://{{ ansible_host }}:{{ item.port }}"
+        status_code: 200
+      loop:
+        - { agent: analyst, port: 6001 }
+        - { agent: devops,  port: 6002 }
+        - { agent: code,    port: 6003 }
+      delegate_to: localhost
+
+    - name: Trigger Nginx reload on control plane
+      ansible.builtin.uri:
+        url: "{{ control_plane_url }}/workers"
+        status_code: 200
+      delegate_to: localhost
+
+    - name: Print summary
+      ansible.builtin.debug:
+        msg:
+          - "Base worker is live at {{ ansible_host }}"
+          - "Analyst : http://{{ ansible_host }}:6001/health"
+          - "DevOps  : http://{{ ansible_host }}:6002/health"
+          - "Code    : http://{{ ansible_host }}:6003/health"
+          - "System is fully operational — open Vercel dashboard"

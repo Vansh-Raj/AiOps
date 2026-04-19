@@ -1,0 +1,50 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+*.egg
+*.egg-info/
+dist/
+build/
+.eggs/
+.venv/
+venv/
+env/
+pip-log.txt
+
+# Runtime data files (auto-generated)
+metrics.csv
+predictor_log.csv
+scaling_state.json
+containers.json
+docker_events.json
+validation_report.json
+
+# Environment
+.env
+.env.*
+!.env.example
+
+# Ansible secrets & sensitive inventory
+ansible/inventory/hosts.ini
+ansible/*.retry
+*.vault_pass
+
+# Docker
+.dockerignore
+
+# Logs
+*.log
+deploy.log
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo

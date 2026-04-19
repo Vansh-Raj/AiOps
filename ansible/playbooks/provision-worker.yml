@@ -1,0 +1,214 @@
+---
+# provision-worker.yml — spin up a new EC2 worker, install Ollama + agent, register with T3 #1
+#
+# Called by AIOps predictor when CPU > 75%:
+#   ansible-playbook provision-worker.yml -e "worker_id=3 agent=devops"
+#
+# Required vars:
+#   worker_id : 3 or 4
+#   agent     : analyst | devops | code
+
+- name: Provision EC2 worker node
+  hosts: localhost
+  gather_facts: false
+  vars:
+    instance_type: t2.micro
+    ami_id: "{{ lookup('env', 'AWS_UBUNTU_AMI') | default('ami-0c7217cdde317cfec') }}"
+    key_name: "{{ lookup('env', 'AWS_KEY_NAME') }}"
+    security_group: "{{ lookup('env', 'AWS_SG_ID') }}"
+    subnet_id: "{{ lookup('env', 'AWS_SUBNET_ID') }}"
+    control_plane_ip: "{{ lookup('env', 'CONTROL_PLANE_IP') }}"
+    control_plane_url: "http://{{ control_plane_ip }}:5000"
+    agent_port: 6000
+
+  tasks:
+    - name: Launch EC2 t2.micro instance
+      amazon.aws.ec2_instance:
+        name: "aiops-worker-{{ worker_id }}-{{ agent }}"
+        instance_type: "{{ instance_type }}"
+        image_id: "{{ ami_id }}"
+        key_name: "{{ key_name }}"
+        security_group: "{{ security_group }}"
+        subnet_id: "{{ subnet_id }}"
+        network:
+          assign_public_ip: true
+        tags:
+          Role: aiops-worker
+          WorkerId: "{{ worker_id }}"
+          Agent: "{{ agent }}"
+        state: present
+        wait: true
+        wait_timeout: 300
+      register: ec2
+
+    - name: Get instance public IP
+      ansible.builtin.set_fact:
+        worker_ip: "{{ ec2.instances[0].public_ip_address }}"
+
+    - name: Add new worker to in-memory inventory
+      ansible.builtin.add_host:
+        name: "worker-{{ worker_id }}"
+        ansible_host: "{{ worker_ip }}"
+        ansible_user: ubuntu
+        ansible_ssh_private_key_file: "~/.ssh/{{ key_name }}.pem"
+        ansible_ssh_common_args: "-o StrictHostKeyChecking=no"
+        worker_id: "{{ worker_id }}"
+        agent: "{{ agent }}"
+
+    - name: Wait for SSH to be ready
+      ansible.builtin.wait_for:
+        host: "{{ worker_ip }}"
+        port: 22
+        delay: 10
+        timeout: 120
+
+    - name: Save worker IP to local state
+      ansible.builtin.copy:
+        content: "{{ worker_ip }}"
+        dest: "/tmp/worker_{{ worker_id }}_ip"
+        mode: "0644"
+
+
+- name: Configure worker — install Docker, Ollama, agent app
+  hosts: "worker-{{ worker_id }}"
+  gather_facts: true
+  become: true
+  vars:
+    agent: "{{ hostvars['worker-' + worker_id]['agent'] }}"
+    worker_id: "{{ worker_id }}"
+    aiops_dir: /opt/aiops
+    control_plane_ip: "{{ lookup('env', 'CONTROL_PLANE_IP') }}"
+    control_plane_url: "http://{{ control_plane_ip }}:5000"
+    agent_port: 6000
+
+  tasks:
+    - name: Update apt cache
+      ansible.builtin.apt:
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Install system packages
+      ansible.builtin.apt:
+        name: [curl, git, python3, python3-pip]
+        state: present
+
+    - name: Install Docker
+      ansible.builtin.shell: curl -fsSL https://get.docker.com | sh
+      args:
+        creates: /usr/bin/docker
+
+    - name: Add ubuntu to docker group
+      ansible.builtin.user:
+        name: ubuntu
+        groups: docker
+        append: true
+
+    - name: Install Ollama
+      ansible.builtin.shell: curl -fsSL https://ollama.ai/install.sh | sh
+      args:
+        creates: /usr/local/bin/ollama
+
+    - name: Start Ollama service
+      ansible.builtin.systemd:
+        name: ollama
+        state: started
+        enabled: true
+
+    - name: Pull Gemma 3 1B model
+      ansible.builtin.command: ollama pull gemma3:1b
+      register: pull_result
+      changed_when: "'already up to date' not in pull_result.stdout"
+      timeout: 600
+
+    - name: Add 1GB swap (t2.micro needs it for Gemma)
+      ansible.builtin.shell: |
+        if [ ! -f /swapfile ]; then
+          fallocate -l 1G /swapfile
+          chmod 600 /swapfile
+          mkswap /swapfile
+          swapon /swapfile
+          echo '/swapfile none swap sw 0 0' >> /etc/fstab
+        fi
+      args:
+        creates: /swapfile
+
+    - name: Create agent directory
+      ansible.builtin.file:
+        path: "{{ aiops_dir }}/agents/{{ agent }}"
+        state: directory
+        mode: "0755"
+
+    - name: Copy agent requirements
+      ansible.builtin.copy:
+        src: "../../agents/requirements.txt"
+        dest: "{{ aiops_dir }}/agents/requirements.txt"
+
+    - name: Copy agent app
+      ansible.builtin.copy:
+        src: "../../agents/{{ agent }}/agent.py"
+        dest: "{{ aiops_dir }}/agents/{{ agent }}/agent.py"
+
+    - name: Install Python dependencies
+      ansible.builtin.pip:
+        requirements: "{{ aiops_dir }}/agents/requirements.txt"
+        state: present
+
+    - name: Create systemd service for agent
+      ansible.builtin.template:
+        src: "../templates/agent.service.j2"
+        dest: "/etc/systemd/system/aiops-agent.service"
+        mode: "0644"
+      notify: Restart agent service
+
+    - name: Enable and start agent service
+      ansible.builtin.systemd:
+        name: aiops-agent
+        state: started
+        enabled: true
+        daemon_reload: true
+
+    - name: Wait for agent health check
+      ansible.builtin.uri:
+        url: "http://localhost:{{ agent_port }}/health"
+        status_code: 200
+      retries: 12
+      delay: 5
+      register: health
+      until: health.status == 200
+
+  handlers:
+    - name: Restart agent service
+      ansible.builtin.systemd:
+        name: aiops-agent
+        state: restarted
+
+
+- name: Register worker with control plane + reload Nginx
+  hosts: localhost
+  gather_facts: false
+  vars:
+    worker_ip: "{{ lookup('file', '/tmp/worker_' + worker_id + '_ip') }}"
+    control_plane_ip: "{{ lookup('env', 'CONTROL_PLANE_IP') }}"
+    control_plane_url: "http://{{ control_plane_ip }}:5000"
+    agent_port: 6000
+
+  tasks:
+    - name: Register worker URL with control plane
+      ansible.builtin.uri:
+        url: "{{ control_plane_url }}/workers/register"
+        method: POST
+        body_format: json
+        body:
+          agent: "{{ agent }}"
+          url: "http://{{ worker_ip }}:{{ agent_port }}"
+        status_code: 200
+
+    - name: Update Nginx config on control plane
+      ansible.builtin.include_tasks: reload-nginx.yml
+
+    - name: Print worker info
+      ansible.builtin.debug:
+        msg:
+          - "Worker {{ worker_id }} ({{ agent }}) is live"
+          - "IP: {{ worker_ip }}"
+          - "URL: http://{{ worker_ip }}:{{ agent_port }}"

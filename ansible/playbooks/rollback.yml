@@ -1,0 +1,49 @@
+---
+# rollback.yml — stop the stack, clear state, restart with defaults
+# Usage: ansible-playbook playbooks/rollback.yml
+
+- name: Rollback AIOps stack
+  hosts: app_servers
+  gather_facts: false
+
+  vars:
+    compose_file: "{{ aiops_dir }}/docker-compose.yml"
+    api_base: "http://{{ ansible_host }}:{{ flask_port }}"
+
+  tasks:
+    - name: Stop all containers
+      community.docker.docker_compose_v2:
+        project_src: "{{ aiops_dir }}"
+        state: stopped
+      become_user: "{{ aiops_user }}"
+
+    - name: Prune stopped containers
+      ansible.builtin.shell: docker container prune -f
+      changed_when: true
+
+    - name: Clear data directory (metrics + state)
+      ansible.builtin.shell: |
+        rm -f {{ aiops_data_dir }}/*.csv \
+               {{ aiops_data_dir }}/*.json
+      changed_when: true
+      ignore_errors: true
+
+    - name: Restart stack with fresh state
+      community.docker.docker_compose_v2:
+        project_src: "{{ aiops_dir }}"
+        state: present
+        recreate: always
+      become_user: "{{ aiops_user }}"
+
+    - name: Wait for Flask to come back
+      ansible.builtin.uri:
+        url: "{{ api_base }}/health"
+        status_code: 200
+      retries: 12
+      delay: 5
+      register: health
+      until: health.status == 200
+
+    - name: Rollback complete
+      ansible.builtin.debug:
+        msg: "Stack rolled back and healthy on {{ inventory_hostname }}"
