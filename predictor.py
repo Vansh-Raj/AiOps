@@ -29,8 +29,24 @@ ANSIBLE_DIR        = os.environ.get("ANSIBLE_DIR",         "ansible")
 
 # Worker slots: 3 and 4 are on-demand, mapped to agents
 WORKER_AGENT_MAP = {3: "devops", 4: "code"}
-# Track which dynamic workers are currently running
-_active_workers: set[int] = set()
+ACTIVE_WORKERS_FILE = os.environ.get("ACTIVE_WORKERS_FILE", "/tmp/aiops_active_workers.json")
+
+
+def _load_active_workers() -> set:
+    try:
+        with open(ACTIVE_WORKERS_FILE) as f:
+            return set(json.load(f))
+    except (FileNotFoundError, json.JSONDecodeError):
+        return set()
+
+
+def _save_active_workers(workers: set) -> None:
+    with open(ACTIVE_WORKERS_FILE, "w") as f:
+        json.dump(list(workers), f)
+
+
+# Track which dynamic workers are currently running (persisted across restarts)
+_active_workers: set[int] = _load_active_workers()
 
 
 def _run_ansible(playbook: str, worker_id: int, agent: str) -> None:
@@ -44,11 +60,15 @@ def _run_ansible(playbook: str, worker_id: int, agent: str) -> None:
     print(f"[predictor] ansible: {' '.join(cmd)}")
     try:
         # Fire and forget — Ansible can take minutes, predictor keeps running
+        env = {
+            **os.environ,
+            "ANSIBLE_CONFIG": os.path.join(ANSIBLE_DIR, "ansible.cfg"),
+        }
         subprocess.Popen(
             cmd,
             stdout=open(f"/tmp/ansible_worker_{worker_id}.log", "w"),
             stderr=subprocess.STDOUT,
-            env={**os.environ},
+            env=env,
         )
     except FileNotFoundError:
         print("[predictor] ansible-playbook not found — scaling logged but not executed")
@@ -60,8 +80,8 @@ LOG_HEADER = [
 ]
 
 # ─── Scaling thresholds ────────────────────────────────────────────────────────
-SCALE_UP_THRESHOLD = 75.0
-SCALE_DOWN_THRESHOLD = 40.0
+SCALE_UP_THRESHOLD = 55.0
+SCALE_DOWN_THRESHOLD = 25.0
 MIN_REPLICAS = 1
 MAX_REPLICAS = 8
 
@@ -313,6 +333,7 @@ class AIEngine:
                 print(f"[predictor] scaling UP — provisioning worker {worker_id} ({agent})")
                 _run_ansible("provision-worker.yml", worker_id=worker_id, agent=agent)
                 _active_workers.add(worker_id)
+                _save_active_workers(_active_workers)
 
     def _ansible_scale_down(self, target_replicas: int) -> None:
         """Terminate on-demand EC2 workers via Ansible."""
@@ -322,6 +343,7 @@ class AIEngine:
                 print(f"[predictor] scaling DOWN — terminating worker {worker_id} ({agent})")
                 _run_ansible("terminate-worker.yml", worker_id=worker_id, agent=agent)
                 _active_workers.discard(worker_id)
+                _save_active_workers(_active_workers)
 
     def _log(self, row: dict) -> None:
         with open(PREDICTOR_LOG, "a", newline="") as f:

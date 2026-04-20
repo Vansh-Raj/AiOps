@@ -12,6 +12,7 @@
   hosts: localhost
   gather_facts: false
   vars:
+    ansible_python_interpreter: /usr/bin/python3
     instance_type: t2.micro
     ami_id: "{{ lookup('env', 'AWS_UBUNTU_AMI') | default('ami-0c7217cdde317cfec') }}"
     key_name: "{{ lookup('env', 'AWS_KEY_NAME') }}"

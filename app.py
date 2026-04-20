@@ -184,8 +184,10 @@ def reset():
     _request_count = 0
     _workload = "normal"
     _recent_response_times.clear()
+    # Truncate metrics to header only — don't delete, predictor keeps file handle
     if os.path.exists(METRICS_FILE):
-        os.remove(METRICS_FILE)
+        with open(METRICS_FILE, "w", newline="") as f:
+            csv.writer(f).writerow(["timestamp", "cpu", "memory", "response_time", "request_count", "replicas"])
     _set_replicas(2)
     return jsonify({"status": "reset complete"})
 

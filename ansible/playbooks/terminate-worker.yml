@@ -8,6 +8,7 @@
   hosts: localhost
   gather_facts: false
   vars:
+    ansible_python_interpreter: /usr/bin/python3
     control_plane_ip: "{{ lookup('env', 'CONTROL_PLANE_IP') }}"
     control_plane_url: "http://{{ control_plane_ip }}:5000"
     agent_port: 6000
